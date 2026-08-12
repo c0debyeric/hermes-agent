@@ -548,6 +548,59 @@ def is_anthropic_bedrock_model(model_id: str) -> bool:
     return model_lower.startswith("anthropic.claude")
 
 
+# Fallback output cap for Bedrock models with no known ceiling (Nova, Llama,
+# DeepSeek, …).  Deliberately the historic hardcoded value: an *over-large*
+# inferenceConfig.maxTokens is a hard ValidationException on Bedrock, not a
+# silent clamp, so an unknown model must not be optimistically raised.
+_BEDROCK_FALLBACK_OUTPUT_TOKENS = 4096
+
+
+def _bedrock_model_output_ceiling(model_id: str) -> int:
+    """Return the maximum output tokens Bedrock will accept for ``model_id``.
+
+    Claude-on-Bedrock resolves through the Anthropic output-limit table
+    (128000 for Opus 4.x/5, 64000 for Sonnet 4.5, …); everything else keeps the
+    conservative fallback because Bedrock rejects — rather than clamps — a
+    maxTokens above the model's real ceiling.
+
+    The region-prefixed inference-profile id (``global.anthropic.claude-opus-5``)
+    is passed through unchanged: the Anthropic lookup is substring-based, so the
+    prefix is harmless.
+    """
+    if is_anthropic_bedrock_model(model_id):
+        from agent.anthropic_adapter import _get_anthropic_max_output
+        return _get_anthropic_max_output(model_id)
+    return _BEDROCK_FALLBACK_OUTPUT_TOKENS
+
+
+def _resolve_bedrock_max_output_tokens(
+    model_id: str,
+    requested: Optional[int] = None,
+    ephemeral: Optional[int] = None,
+) -> int:
+    """Resolve inferenceConfig.maxTokens for a Converse call.
+
+    Priority: truncation-recovery boost > explicit ``model.max_tokens`` >
+    the model's own ceiling.  Always clamped to the ceiling, because Bedrock
+    raises ValidationException ("The maximum tokens you requested exceeds the
+    model limit") instead of clamping.
+
+    Why the ephemeral boost matters: on ``finish_reason='length'`` the
+    conversation loop sets ``agent._ephemeral_max_output_tokens`` and doubles it
+    per retry.  Without honouring it here, all four continuation retries re-send
+    a byte-identical request and recovery is mathematically impossible — the
+    turn always dies with "Response remained truncated after 4 continuation
+    attempts".  Upstream: NousResearch/hermes-agent#37298, PR #71367.
+    """
+    ceiling = _bedrock_model_output_ceiling(model_id)
+    for candidate in (ephemeral, requested):
+        if isinstance(candidate, bool):  # bool is an int subclass — reject
+            continue
+        if isinstance(candidate, (int, float)) and candidate > 0:
+            return min(int(candidate), ceiling)
+    return ceiling
+
+
 # ---------------------------------------------------------------------------
 # Message format conversion: OpenAI → Bedrock Converse
 # ---------------------------------------------------------------------------

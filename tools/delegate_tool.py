@@ -1102,6 +1102,28 @@ _SUMMARY_HEADROOM_FRACTION = 0.5
 # Floor so a single summary always gets a usable slice even when the parent is
 # already nearly full — below this we'd be truncating to noise.
 _MIN_SUMMARY_CHARS = 2000
+
+
+def _parent_context_occupancy(parent_agent, compressor) -> int:
+    """Return the parent's CURRENT context-window occupancy in tokens.
+
+    ``agent.session_prompt_tokens`` looks right but is wrong here: it is a
+    MONOTONIC session counter (``+= prompt_tokens`` per API response) and
+    ``CanonicalUsage.prompt_tokens`` includes cache-read tokens, so on any long
+    cached session it races far past ``context_length``.  Measured on a 1M-window
+    model: 11.09M cumulative while real occupancy was 143K — which drove
+    ``headroom_tokens`` negative and crushed every subagent summary to the
+    2000-char floor regardless of actual free space.
+
+    ``compressor.last_prompt_tokens`` is the real occupancy of the last request
+    (the same field the CLI status bar uses).  Fall back to the cumulative
+    counter only when the compressor has no reading yet (first turn), where the
+    two are equivalent anyway.  Upstream: NousResearch/hermes-agent#84020.
+    """
+    last = getattr(compressor, "last_prompt_tokens", 0) or 0
+    if isinstance(last, (int, float)) and last > 0:
+        return int(last)
+    return getattr(parent_agent, "session_prompt_tokens", 0) or 0
 # No default wall-clock cap on child agents: legitimate heavy subagent work
 # (deep reviews, research fan-outs, slow reasoning models) was being killed
 # mid-task. Errors should come from what the child actually does; stuck-child
@@ -2348,7 +2370,7 @@ def _parent_summary_char_budget(parent_agent, n_summaries: int) -> Optional[int]
         if not isinstance(context_length, int) or context_length <= 0:
             return None
 
-        used_tokens = getattr(parent_agent, "session_prompt_tokens", 0)
+        used_tokens = _parent_context_occupancy(parent_agent, compressor)
         if not isinstance(used_tokens, (int, float)) or used_tokens < 0:
             used_tokens = 0
 
