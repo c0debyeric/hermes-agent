@@ -110,6 +110,72 @@ def _require_boto3():
     return boto3
 
 
+def _resolve_bedrock_socket_read_timeout() -> float:
+    """Socket read timeout (seconds) for the ``bedrock-runtime`` HTTP client.
+
+    WHY THIS EXISTS: botocore's default ``read_timeout`` is **60s**, and the
+    Bedrock client was constructed with no ``botocore.config.Config`` at all,
+    so it silently inherited that 60s. A reasoning model (Claude Opus) routinely
+    thinks for longer than 60s before emitting its first byte — especially while
+    composing a large ``write_file`` argument on a ~65K-token context. The socket
+    therefore tore the request down mid-generation with
+    ``ReadTimeoutError``, every one of the agent loop's 3 retries hit the same
+    wall (observed elapsed 62s / 127s / 195s = 60s + backoff, exactly), and the
+    turn died with zero tokens of useful output. The failure is a CLIENT-SIDE
+    stopwatch, not a provider outage — Bedrock was still working on the answer.
+
+    This is the Bedrock/boto3 counterpart of upstream #43570, which fixed the
+    identical bug class on the httpx path by flooring the socket read timeout at
+    the stale-stream detector's patience. The detector (see
+    ``_derive_stream_stale_timeout`` in chat_completion_helpers) is the component
+    that OWNS declaring a stream dead: it scales to 180–300s, emits diagnostics
+    and drives retry. A 60s socket timeout preempts it, so the socket budget must
+    always be the looser of the two.
+
+    Priority: ``providers.bedrock.request_timeout_seconds`` (or the per-model
+    ``timeout_seconds``) from config.yaml → 600s default. 600s is chosen to sit
+    comfortably above the detector's 300s ceiling while still bounding a truly
+    hung socket, so a wedged connection is caught by the watchdog (with its
+    logging and client eviction) rather than by a bare socket error.
+    """
+    try:
+        from hermes_cli.timeouts import get_provider_request_timeout
+        configured = get_provider_request_timeout("bedrock")
+        if configured and configured > 0:
+            return float(configured)
+    except Exception:
+        # Config unreadable (fresh install, partial profile) — never let timeout
+        # resolution be the reason the provider can't start.
+        logger.debug("bedrock: provider timeout config unreadable", exc_info=True)
+    return 600.0
+
+
+def _bedrock_client_config():
+    """Build the ``botocore`` Config used for every ``bedrock-runtime`` client.
+
+    ``connect_timeout`` stays short (15s): failing to establish a TCP/TLS session
+    is a real network fault worth surfacing fast, and it is unrelated to how long
+    the model takes to think.
+
+    ``total_max_attempts=1`` disables botocore's internal retry loop, which is
+    load-bearing once the read timeout is 600s: botocore's legacy default would
+    retry a timed-out request up to 4 times *inside a single agent attempt*,
+    stacking 4×600s before the agent loop's own retry even sees the failure. The
+    agent loop already owns retry, backoff and diagnostics, so a nested retrier
+    only inflates wall-clock and makes the ``Elapsed:`` figure in the agent's
+    error report unattributable to any one request. NOTE the botocore trap:
+    ``retries={"max_attempts": N}`` means N *retries* and is silently rewritten
+    to ``total_max_attempts = N + 1``, so ``max_attempts=1`` still allows two
+    requests. Set ``total_max_attempts`` directly to say what we mean.
+    """
+    from botocore.config import Config as BotocoreConfig
+    return BotocoreConfig(
+        read_timeout=_resolve_bedrock_socket_read_timeout(),
+        connect_timeout=15,
+        retries={"total_max_attempts": 1, "mode": "standard"},
+    )
+
+
 def _get_bedrock_runtime_client(region: str):
     """Get or create a cached ``bedrock-runtime`` client for the given region.
 
@@ -119,6 +185,7 @@ def _get_bedrock_runtime_client(region: str):
         boto3 = _require_boto3()
         _bedrock_runtime_client_cache[region] = boto3.client(
             "bedrock-runtime", region_name=region,
+            config=_bedrock_client_config(),
         )
     return _bedrock_runtime_client_cache[region]
 
@@ -668,6 +735,59 @@ def is_anthropic_bedrock_model(model_id: str) -> bool:
             model_lower = model_lower[len(prefix):]
             break
     return model_lower.startswith("anthropic.claude")
+
+
+# Fallback output cap for Bedrock models with no known ceiling (Nova, Llama,
+# DeepSeek, …).  Deliberately the historic hardcoded value: an *over-large*
+# inferenceConfig.maxTokens is a hard ValidationException on Bedrock, not a
+# silent clamp, so an unknown model must not be optimistically raised.
+_BEDROCK_FALLBACK_OUTPUT_TOKENS = 4096
+
+
+def _bedrock_model_output_ceiling(model_id: str) -> int:
+    """Return the maximum output tokens Bedrock will accept for ``model_id``.
+
+    Claude-on-Bedrock resolves through the Anthropic output-limit table
+    (128000 for Opus 4.x/5, 64000 for Sonnet 4.5, …); everything else keeps the
+    conservative fallback because Bedrock rejects — rather than clamps — a
+    maxTokens above the model's real ceiling.
+
+    The region-prefixed inference-profile id (``global.anthropic.claude-opus-5``)
+    is passed through unchanged: the Anthropic lookup is substring-based, so the
+    prefix is harmless.
+    """
+    if is_anthropic_bedrock_model(model_id):
+        from agent.anthropic_adapter import _get_anthropic_max_output
+        return _get_anthropic_max_output(model_id)
+    return _BEDROCK_FALLBACK_OUTPUT_TOKENS
+
+
+def _resolve_bedrock_max_output_tokens(
+    model_id: str,
+    requested: Optional[int] = None,
+    ephemeral: Optional[int] = None,
+) -> int:
+    """Resolve inferenceConfig.maxTokens for a Converse call.
+
+    Priority: truncation-recovery boost > explicit ``model.max_tokens`` >
+    the model's own ceiling.  Always clamped to the ceiling, because Bedrock
+    raises ValidationException ("The maximum tokens you requested exceeds the
+    model limit") instead of clamping.
+
+    Why the ephemeral boost matters: on ``finish_reason='length'`` the
+    conversation loop sets ``agent._ephemeral_max_output_tokens`` and doubles it
+    per retry.  Without honouring it here, all four continuation retries re-send
+    a byte-identical request and recovery is mathematically impossible — the
+    turn always dies with "Response remained truncated after 4 continuation
+    attempts".  Upstream: NousResearch/hermes-agent#37298, PR #71367.
+    """
+    ceiling = _bedrock_model_output_ceiling(model_id)
+    for candidate in (ephemeral, requested):
+        if isinstance(candidate, bool):  # bool is an int subclass — reject
+            continue
+        if isinstance(candidate, (int, float)) and candidate > 0:
+            return min(int(candidate), ceiling)
+    return ceiling
 
 
 # ---------------------------------------------------------------------------

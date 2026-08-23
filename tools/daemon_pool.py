@@ -38,8 +38,14 @@ class DaemonThreadPoolExecutor(ThreadPoolExecutor):
     """ThreadPoolExecutor variant whose workers do not block process exit."""
 
     def _adjust_thread_count(self) -> None:
-        # Mirrors CPython's implementation (3.8–3.13) with two changes:
-        # daemon=True and no _threads_queues registration.
+        # Mirrors CPython's implementation with two changes: daemon=True and no
+        # _threads_queues registration.  The internal _worker() contract differs
+        # across CPython versions, so feature-detect rather than hard-coding one:
+        #   * 3.8–3.13: _worker(executor_ref, work_queue, initializer, initargs)
+        #   * 3.14+:    _worker(executor_ref, ctx, work_queue), where the
+        #               initializer/initargs live inside a WorkerContext built by
+        #               prepare_context() and exposed via _create_worker_context().
+        #               self._initializer / self._initargs no longer exist.
         if self._idle_semaphore.acquire(timeout=0):
             return
 
@@ -47,18 +53,34 @@ class DaemonThreadPoolExecutor(ThreadPoolExecutor):
             q.put(None)
 
         num_threads = len(self._threads)
-        if num_threads < self._max_workers:
-            thread_name = "%s_%d" % (self._thread_name_prefix or self, num_threads)
-            t = threading.Thread(
-                name=thread_name,
-                target=_worker,
-                args=(
-                    weakref.ref(self, weakref_cb),
-                    self._work_queue,
-                    self._initializer,
-                    self._initargs,
-                ),
-                daemon=True,
+        if num_threads >= self._max_workers:
+            return
+
+        thread_name = "%s_%d" % (self._thread_name_prefix or self, num_threads)
+
+        if hasattr(self, "_create_worker_context"):
+            # CPython 3.14+ WorkerContext API.
+            worker_args = (
+                weakref.ref(self, weakref_cb),
+                self._create_worker_context(),
+                self._work_queue,
             )
-            t.start()
-            self._threads.add(t)
+        else:
+            # CPython 3.8–3.13 legacy args.  These attrs don't exist on 3.14+
+            # but this branch is unreachable there (guarded by the hasattr check
+            # above), so the type-checker's "unknown attribute" warning is moot.
+            worker_args = (
+                weakref.ref(self, weakref_cb),
+                self._work_queue,
+                self._initializer,  # type: ignore[attr-defined]
+                self._initargs,  # type: ignore[attr-defined]
+            )
+
+        t = threading.Thread(
+            name=thread_name,
+            target=_worker,
+            args=worker_args,
+            daemon=True,
+        )
+        t.start()
+        self._threads.add(t)  # type: ignore[attr-defined]

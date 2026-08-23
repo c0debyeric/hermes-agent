@@ -1861,11 +1861,24 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
         _bt = agent._get_transport()
         region = getattr(agent, "_bedrock_region", None) or "us-east-1"
         guardrail = getattr(agent, "_bedrock_guardrail_config", None)
+        # Consume the truncation-recovery boost the same way every other
+        # api_mode does. Without this the Converse branch sent a flat
+        # `agent.max_tokens or 4096` and ignored the loop's per-retry doubling,
+        # so all 4 continuation retries were byte-identical and every
+        # length-truncation ended the turn. Upstream #37298 / PR #71367.
+        _ephemeral_out = getattr(agent, "_ephemeral_max_output_tokens", None)
+        if _ephemeral_out is not None:
+            agent._ephemeral_max_output_tokens = None  # consume immediately
+        from agent.bedrock_adapter import _resolve_bedrock_max_output_tokens
         return _bt.build_kwargs(
             model=agent.model,
             messages=api_messages,
             tools=tools_for_api,
-            max_tokens=agent.max_tokens or 4096,
+            max_tokens=_resolve_bedrock_max_output_tokens(
+                agent.model,
+                requested=agent.max_tokens,
+                ephemeral=_ephemeral_out,
+            ),
             region=region,
             guardrail_config=guardrail,
         )
